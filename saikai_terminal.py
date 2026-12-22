@@ -1931,6 +1931,20 @@ def encode_key(key: str, character: Optional[str],
             # terminal only delivers a DISTINCT modified-enter under a modern
             # protocol, so the child is kitty-aware here.
             return f"\x1b[13;{mod}u"
+    # Shift/Ctrl on Backspace, Tab and Space. A host speaking the kitty protocol
+    # (Textual turns it on) reports these as distinct keys with no character, and
+    # they fell through to None — the keypress vanished. Negotiated children get
+    # the CSI-u form; everyone else the bytes a legacy terminal sends.
+    # (#audit-modified-bs-tab-space)
+    if modifiers and modifiers <= {"shift", "ctrl"} and base in (
+            "backspace", "tab", "space"):
+        if base == "space":                       # ctrl+space is in _KEYMAP (NUL)
+            return " " if "ctrl" not in modifiers else "\x00"
+        if negotiated:
+            return f"\x1b[{127 if base == 'backspace' else 9};{mod}u"
+        if base == "backspace":
+            return "\x08" if "ctrl" in modifiers else "\x7f"
+        return "\x1b[Z" if "shift" in modifiers else "\t"
     # Meta / Alt = ESC prefix — readline word ops (alt+b/f/d backward/forward/
     # kill-word, alt+. , alt+backspace = backward-kill-word) must reach claude too.
     if key.startswith("alt+"):
@@ -3216,6 +3230,14 @@ class AgentTerminal(Widget):  # type: ignore[misc]  # Widget is object w/o textu
             main.icon_name = icon_name
             self._screen = main
             self._stream = self._main_stream
+            # Entering ALT repaints via alternate.reset(); leaving it changes
+            # every visible row too, but MAIN's cells did not change so nothing
+            # is dirty — and the pane would keep showing the ALT rows
+            # (rendering invariant 4). (#audit-alt-exit-dirty)
+            try:
+                main.dirty.update(range(main.lines))
+            except Exception:
+                pass
         try:
             visible = bool(getattr(self, "_cursor_visible", True))
             if _PYTE_DECTCEM is not None:
@@ -4377,6 +4399,14 @@ class AgentTerminal(Widget):  # type: ignore[misc]  # Widget is object w/o textu
             if idx < 0:
                 return None
             return hist[idx] if idx < len(hist) else screen.buffer[idx - len(hist)]
+        # A row ABOVE the live view (y < 0) exists only for a selection whose
+        # anchor rode the autoscroll back down to the live bottom: it names a
+        # scrollback line. screen.buffer[y] would invent an empty row for it —
+        # and drop those lines from the copy. (#audit-sel-above-live)
+        if y < 0:
+            hist = screen.history.top
+            idx = len(hist) + y
+            return hist[idx] if idx >= 0 else None
         # Live view: while frozen, read the pinned snapshot so render AND copy
         # reflect the displayed frame, not the still-mutating live buffer (the
         # reader keeps feeding pyte while frozen). Guard the row length so a

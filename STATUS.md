@@ -3,6 +3,27 @@
 Current state, open threads, and next steps. Architecture and invariants live in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); this file is what changes week to week.
 
+## 2026-12-22(Tue) — whole-system audit
+
+- Audit of all five areas at `feature/keymap-v2` 8fbe94b (5 auditors + 5 verifiers):
+  22 confirmed, 3 plausible, 1 refuted.
+- **`fix/system-audit-2026-12`** (worktree `~/projects/saikai-audit`, based on
+  `feature/keymap-v2`): the 7 priority + 8 medium findings fixed, regressions in
+  `tests/test_system_audit.py`. See CHANGELOG "Fixed (whole-system audit)".
+- Still open from that audit (low):
+  - a name/favorite given to a new codex pane before its first prompt is lost at re-key;
+  - `saikai --here` exits in a folder that only has Codex threads;
+  - menu `c` (/compact) does nothing from the list (menu `C` works);
+  - toasts with a literal "(F10)" / "K" ignore a `[keys]` remap;
+  - `_is_real_user_msg` drops prompts that contain `# Plan`-style headings;
+  - mirror: unauthenticated peers can hold all 48 connection slots; connect/disconnect
+    churn stacks toasts;
+  - README: mirror TLS default is described as off (it is on), old keys in places;
+  - `scripts/make_demo_gif.py` / `make_screenshots.py` still press keymap-v1 keys
+    (to be redone with the demo video);
+  - Windows: a summarizer / `$EDITOR` path with spaces cannot be given;
+  - a shrinking resize overwrites the child's saved cursor (DECSC).
+
 ## 2026-10-22(Thu)
 
 ### In flight

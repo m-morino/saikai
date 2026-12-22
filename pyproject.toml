@@ -21,7 +21,7 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = [
-    "textual>=0.50",
+    "textual>=7.0",
     "rich>=15.0.0",
     "pyte>=0.8",
     "regex>=2024.11.6",

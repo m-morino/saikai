@@ -178,8 +178,8 @@ def build_restore_rows(entries: tuple[WorksetEntry, ...], host_id: str,
         selected = False
         if entry.host_id != host_id:
             reason = "another host"
-        elif entry.provider != "claude" or entry.target.mode != "id":
-            reason = "only Claude session IDs can be restored here"
+        elif entry.provider not in ("claude", "codex") or entry.target.mode != "id":
+            reason = "only Claude and Codex session IDs can be restored here"
         elif sid in seen:
             reason = "duplicate session"
         else:

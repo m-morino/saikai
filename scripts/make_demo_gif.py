@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "textual>=0.50", "platformdirs>=3", "pyte>=0.8", "pillow>=10", "segno>=1.6",
+#   "textual>=7.0", "platformdirs>=3", "pyte>=0.8", "pillow>=10", "segno>=1.6",
 #   "pywinpty>=2; sys_platform == 'win32'",
 #   "ptyprocess>=0.7; sys_platform != 'win32'",
 # ]

@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "textual>=0.50",
+#   "textual>=7.0",
 #   "rich>=15.0.0",                       # grapheme-aware cell widths + mirror width table
 #   "pyte>=0.8",                          # PTY byte-stream -> screen grid (split-live)
 #   "regex>=2024.11.6",                   # Unicode grapheme segmentation (terminal rendering)
@@ -2800,8 +2800,9 @@ def parse_session(jsonl_path: Path) -> dict | None:
         # project_name to the freshness keys above: that would force a full
         # re-parse of every cached session — a quarter-gigabyte of JSONL here —
         # for one string already sitting in the path we were handed.
-        if not cached.get("project_name"):
+        if not cached.get("project_name") or not cached.get("projects_root"):
             cached["project_name"] = jsonl_path.parent.name
+            cached["projects_root"] = str(jsonl_path.parent.parent)
             try:
                 _write_json(cache_file, cached)
             except Exception:
@@ -2913,6 +2914,9 @@ def parse_session(jsonl_path: Path) -> dict | None:
         # still place the session on the list after Claude deletes the file it
         # was derived from. (#session-memory)
         "project_name": jsonl_path.parent.name,
+        # ...and the projects root, so a record made under one CLAUDE_CONFIG_DIR
+        # is not read as "deleted" under another. (#audit-memory-root)
+        "projects_root": str(jsonl_path.parent.parent),
     }
     if prior_topics:
         parsed["topics"] = prior_topics
@@ -3177,7 +3181,7 @@ def load_codex_sessions(since: "datetime | None") -> list[dict]:
         row = _enrich_session(tid, parsed, latest["path"], latest["mtime"])
         # claude-style encoded project name so project_short / the Project
         # column render codex rows exactly like claude ones for the same cwd
-        row["project_name"] = re.sub(r"[:/\\.]", "-", latest["cwd"] or "")
+        row["project_name"] = _encode_project_dir(latest["cwd"] or "")
         rows.append(row)
     return rows
 
@@ -3489,11 +3493,24 @@ def _is_claude_record_file(f) -> bool:
     return not f.stem.startswith("codex-")
 
 
-def _live_transcript_sids() -> set:
+def _record_is_foreign(rec) -> bool:
+    """True for a parsed record made under a DIFFERENT projects root (another
+    CLAUDE_CONFIG_DIR account). Its transcript is not ours to call deleted, nor
+    its record ours to trim. Records older than the field count as ours, as
+    before. (#audit-memory-root)"""
+    root = rec.get("projects_root") if isinstance(rec, dict) else None
+    if not root or not isinstance(root, str):
+        return False
+    return os.path.normcase(root) != os.path.normcase(str(PROJECTS_ROOT))
+
+
+def _live_transcript_sids() -> "set | None":
     """Every session id whose transcript is on disk right now. One shallow glob
     per project dir — the authority on 'this session is NOT expired', and the
     reason a transcript that merely moved project dirs can't be mistaken for a
-    deleted one."""
+    deleted one. None when the projects root cannot be listed (unmounted,
+    permissions): "unknown" must not read as "everything was deleted".
+    A root that does not exist at all is simply empty."""
     live = set()
     try:
         for d in PROJECTS_ROOT.iterdir():
@@ -3504,8 +3521,10 @@ def _live_transcript_sids() -> set:
                     live.add(f.stem)
             except OSError:
                 continue
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError:
+        return None
     return live
 
 
@@ -3586,6 +3605,8 @@ def load_expired_sessions(known_sids, since=None, project_names=None) -> list[di
         return []
     known = set(known_sids or ())
     live = _live_transcript_sids()
+    if live is None:                 # can't tell what is gone → claim nothing is
+        return []
     scope = set(project_names) if project_names else None
     rows: dict = {}
 
@@ -3600,6 +3621,8 @@ def load_expired_sessions(known_sids, since=None, project_names=None) -> list[di
             continue
         rec = _read_json(f, None)
         if not isinstance(rec, dict) or not rec.get("first_ts"):
+            continue
+        if _record_is_foreign(rec):
             continue
         # Records written before project_name existed — and whose transcript
         # was already gone at upgrade, i.e. exactly the rows recovered on the
@@ -4160,7 +4183,7 @@ def project_short(name: str) -> str:
     suffix, e.g. <home>-myrepo → myrepo. Derived from Path.home() so it works for
     any user / OS. Case-INSENSITIVE because Claude Code lowercases the Windows
     drive letter in the encoded project-dir name (`c--Users-…` vs `C:\\Users\\…`)."""
-    home_enc = re.sub(r"[:/\\.]", "-", str(Path.home()))
+    home_enc = _encode_project_dir(str(Path.home()))
     if name.lower().startswith(home_enc.lower()):
         return (name[len(home_enc):].lstrip("-") or name)[:14]
     return name[:14]
@@ -4174,19 +4197,27 @@ def label_for(s: dict) -> str:
     return fallback if fallback else _c("(empty)", GRAY)
 
 
+_TITLE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
 def _pane_title(s: "dict | None", sid: str, term=None) -> str:
     """Human label for a live pane's tab — custom name (Shift+F2) → ai_title →
     summary → first user message → Claude's own session name (a project auto-slug
     like "saikai-d1", so only a fallback below the descriptive titles) → the term's
     launch title (e.g. a new session's folder name) → a short id only as a last
     resort, so a tab never shows just a bare session id."""
+    # A label is one line of printable text: a first message can carry a TAB or
+    # CR (pasted TSV / code), which a tab strip mis-renders and the workset
+    # store rejects — failing the whole save. (#audit-title-ctrl)
+    def _clean(t) -> str:
+        return " ".join(_TITLE_CTRL_RE.sub(" ", str(t or "")).split())
     if s:
-        t = (s.get("custom_title") or s.get("ai_title") or s.get("summary")
-             or _first_msg(s) or s.get("claude_name") or "").strip()
+        t = _clean(s.get("custom_title") or s.get("ai_title") or s.get("summary")
+                   or _first_msg(s) or s.get("claude_name"))
         if t:
             return t
     if term is not None:
-        tt = (getattr(term, "title", "") or "").strip()
+        tt = _clean(getattr(term, "title", ""))
         if tt:
             return tt
     return sid[:8]
@@ -4212,7 +4243,7 @@ def _new_session_stub(sid: str, cwd: str, title: str) -> dict:
     # UPPERCASE 'C--…' (Path.cwd() yields 'C:'). The old force-lowercase pointed
     # jsonl_path / project_name at a dir that doesn't exist. Self-heals on the
     # next scan either way, but matching now avoids a transient mismatch. (#audit-drivecase)
-    enc = re.sub(r"[:/\\.]", "-", str(cwd))
+    enc = _encode_project_dir(str(cwd))
     s = {
         "id": sid, "provider": _ACTIVE_PROVIDER.id,
         "first_ts": iso, "last_ts": iso, "ai_title": "",
@@ -4270,6 +4301,40 @@ def _complete_dir(val: str, cache: dict | None = None,
 
 
 # ── Display ──────────────────────────────────────────────────────────────────
+def _resolve_sid_arg(arg: str, set_file: Path) -> str:
+    """The FULL session id a --hide / --favorite argument names. --table prints
+    8-character ids, and the sets match whole ids only — storing the prefix
+    reported success and changed nothing. Exits 1 when the prefix names no
+    session or more than one. (#audit-cli-sid-prefix)"""
+    want = _trim_sid(arg)
+    low = want.lower()
+    found: set = {x for x in _load_set(set_file) if x.lower().startswith(low)}
+    try:
+        for d in PROJECTS_ROOT.iterdir():
+            if d.is_dir():
+                found.update(f.stem for f in d.glob("*.jsonl")
+                             if f.stem.lower().startswith(low))
+    except OSError:
+        pass
+    try:                               # remembered + codex rows (codex-<id>.json)
+        for f in PARSED_DIR.glob("*.json"):
+            stem = f.stem[6:] if f.stem.startswith("codex-") else f.stem
+            if stem.lower().startswith(low):
+                found.add(stem)
+    except OSError:
+        pass
+    if want in found:
+        return want
+    if len(found) == 1:
+        return next(iter(found))
+    if not found:
+        print(_c(f"  no session id starts with {want!r}", RED), file=sys.stderr)
+    else:
+        print(_c(f"  {want!r} is ambiguous ({len(found)} sessions): "
+                 + ", ".join(sorted(x[:13] for x in found)[:6]), RED), file=sys.stderr)
+    sys.exit(1)
+
+
 def _find_session_jsonl(sid_prefix: str) -> Path | None:
     sid_prefix = _trim_sid(sid_prefix)
     projects = PROJECTS_ROOT
@@ -6325,7 +6390,7 @@ def textual_pick(sessions: list[dict], repo: Path | None, show_project: bool,
     except ImportError as e:
         print(_c(f"  textual is required but not installed ({e}). "
                  f"Install it with: uv tool install textual "
-                 f"(or: pip install 'textual>=0.50')", RED), file=sys.stderr)
+                 f"(or: pip install 'textual>=7.0')", RED), file=sys.stderr)
         sys.exit(1)
 
     # Live split-terminal support is OPTIONAL and degrades gracefully: if
@@ -8683,6 +8748,7 @@ def textual_pick(sessions: list[dict], repo: Path | None, show_project: bool,
                     pass
                 try:
                     self._set_preview(Text(msg, style="dim italic"))
+                    self._preview_overwritten()
                 except Exception:
                     pass
             # Restore the user's scroll position so a BACKGROUND rebuild (the live
@@ -8949,11 +9015,18 @@ def textual_pick(sessions: list[dict], repo: Path | None, show_project: bool,
             # static (non-live) preview gets cleared and rewritten each time —
             # visible flicker + a disk re-read for nothing. The Tab mode-toggle
             # changes preview_mode, so it still re-renders; F5 / row changes too.
+            # "Same" includes what the preview SHOWS about the row: the marker
+            # legend (favorite / hidden / open) and its name. Without that the
+            # guard kept a stale preview after f, h or a rename.
+            # (#audit-preview-stale)
+            sig = self._preview_sig(sid)
             if (sid == getattr(self, "_last_preview_sid", object())
-                    and self.preview_mode == getattr(self, "_last_preview_mode", None)):
+                    and self.preview_mode == getattr(self, "_last_preview_mode", None)
+                    and sig == getattr(self, "_last_preview_sig", None)):
                 return
             self._last_preview_sid = sid
             self._last_preview_mode = self.preview_mode
+            self._last_preview_sig = sig
             if not sid:
                 self._set_preview()
                 return
@@ -9001,6 +9074,25 @@ def textual_pick(sessions: list[dict], repo: Path | None, show_project: bool,
                 self._set_preview(*parts)
             except Exception as e:
                 self._set_preview(Text(f"(preview failed for {sid[:8]}: {e})"))
+
+        def _preview_sig(self, sid) -> tuple:
+            """The row state a rendered preview depends on (cheap; prefs cached)."""
+            if not sid:
+                return ()
+            s = self._sid_index.get(sid) or {}
+            try:
+                live = bool(self._live is not None and self._live.has(sid))
+            except Exception:
+                live = False
+            return (sid in _load_favorites(), sid in _load_hidden(),
+                    s.get("custom_title") or "", bool(s.get("is_open")),
+                    s.get("session_status") or "", live)
+
+        def _preview_overwritten(self) -> None:
+            """Something other than _update_preview wrote the preview (a group
+            header, the empty-list message): the next row highlight must render
+            even if it is the row shown before. (#audit-preview-stale)"""
+            self._last_preview_sid = object()
 
         def _set_preview(self, *renderables) -> None:
             """Replace the preview Static's content with one or more Rich
@@ -9571,6 +9663,7 @@ def textual_pick(sessions: list[dict], repo: Path | None, show_project: bool,
                     self._set_preview(
                         Text(f"\n  ── {label} ──", style="bold #7aa2f7"),
                         Text("  group header — no session selected", style="dim"))
+                    self._preview_overwritten()
                 except Exception:
                     pass
                 return
@@ -9838,6 +9931,11 @@ def textual_pick(sessions: list[dict], repo: Path | None, show_project: bool,
             from textual.widgets import Input, TextArea
             if isinstance(self.focused, (Input, TextArea)):
                 return
+            # a dialog owns the keyboard — and the clipboard: a paste while Help
+            # or a confirm is up must not land in the agent behind it. Same gate
+            # as keys (check_action) and the mirror. (#audit-paste-modal)
+            if len(self.screen_stack) > 1:
+                return
             term = self._visible_terminal()
             if term is not None:
                 term.paste_text(text)
@@ -9897,7 +9995,7 @@ def textual_pick(sessions: list[dict], repo: Path | None, show_project: bool,
             user confirmation. Acceptance is not proof that async mount succeeded."""
             assert _LIVE_TERM is not None and self._live is not None
             if self._expired_block(sid):             # transcript deleted (#session-memory)
-                return
+                return False                         # refused — None means "asking"
             if self._remote_origin_block(sid):       # Desktop-SSH mirror (#remote-origin)
                 return False
             if self._live.has(sid):                  # already running → switch
@@ -9918,6 +10016,11 @@ def textual_pick(sessions: list[dict], repo: Path | None, show_project: bool,
                 try:
                     if saved_cwd is None:
                         argv, cwd, env = _build_resume_invocation(sid, all_sessions)
+                    elif s is not None and s.get("provider") == "codex":
+                        # a saved codex pane resumes with codex, from the cwd
+                        # the workset recorded (#audit-workset-codex)
+                        argv, cwd, env = _build_codex_resume_invocation(
+                            sid, {"cwd": saved_cwd})
                     else:
                         # Named snapshots keep their reviewed cwd even when the
                         # history index changes while an elsewhere gate is open.
@@ -10668,6 +10771,14 @@ def textual_pick(sessions: list[dict], repo: Path | None, show_project: bool,
                         stub = _new_session_stub(sid, cwd, Path(cwd).name or sid[:8])
                         if isinstance(row, dict) and row.get("provider") == "codex":
                             stub["provider"] = "codex"   # else `claude --resume <thread>`
+                        # the stub describes an already LAUNCHED pane; this one has
+                        # not launched, so take ownership from the registry or every
+                        # out-of-scope pane asks "open elsewhere?" (#audit-restore-stub)
+                        _act, _kinds = _load_active_sessions(), _active_session_kinds()
+                        _kind = _kinds.get(sid) or ""
+                        stub.update(is_open=sid in _act, is_active=sid in _act,
+                                    session_status=_act.get(sid, ""), live_kind=_kind,
+                                    is_bg=bool(_kind) and _kind != "interactive")
                         all_sessions.append(stub)
                         self._sid_index[sid] = stub
                     else:
@@ -13873,9 +13984,16 @@ def _dedup_sessions_by_id(sessions: list[dict]) -> list[dict]:
     return list(by_id.values()) if len(by_id) != len(sessions) else sessions
 
 
+def _projdir_key(text: str) -> str:
+    """Comparison key for a cwd or a project-dir name. Claude turns EVERY
+    non-alphanumeric character into '-' (see _encode_project_dir), so '_', a
+    space and non-ASCII letters must fold too — otherwise /x/my_project misses
+    its own dir and falls back to an ancestor's. (#audit-projdir-encode)"""
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
 def _path_to_key(p: Path) -> str:
-    s = str(p.resolve()).lower()
-    return re.sub(r"[\\/:.\-]+", "-", s).strip("-")
+    return _projdir_key(str(p.resolve()))
 
 
 def find_project_dir(cwd: Path) -> Path | None:
@@ -13888,7 +14006,7 @@ def find_project_dir(cwd: Path) -> Path | None:
     # containment test align on segment edges. (#audit-projdir-substr)
     padded_cwd = "-" + cwd_key + "-"
     for cand in _project_dirs(projects_root):
-        cand_key = re.sub(r"[\-\.]+", "-", cand.name.lower()).strip("-")
+        cand_key = _projdir_key(cand.name)
         if cand_key and ("-" + cand_key + "-") in padded_cwd:
             if len(cand_key) > best_len:
                 best, best_len = cand, len(cand_key)
@@ -14724,6 +14842,10 @@ def _trim_remembered_sessions(live_sids: set) -> None:
         return
     if len(gone) <= cap:
         return
+    # another account's records are not this run's to drop
+    gone = [f for f in gone if not _record_is_foreign(_read_json(f, None))]
+    if len(gone) <= cap:
+        return
 
     def _key(f):
         rec = _read_json(f, None)
@@ -14786,6 +14908,12 @@ def _sweep_cache_litter() -> None:
     # count instead of age below. (#session-memory)
     remembered = _archive_enabled()
     live_sids = _live_transcript_sids() if remembered else set()
+    if live_sids is None:
+        # projects root unreadable: every record would look "gone". Sweep only
+        # the re-creatable caches and leave the memory alone this run.
+        unknown, live_sids = True, set()
+    else:
+        unknown = False
     for d in (PARSED_DIR, PREVIEW_DIR, PREVIEW_FULL_DIR):
         try:
             for f in d.glob("*"):
@@ -14799,7 +14927,7 @@ def _sweep_cache_litter() -> None:
                     pass
         except Exception:
             pass
-    if remembered:
+    if remembered and not unknown:
         _trim_remembered_sessions(live_sids)
 
 
@@ -14966,13 +15094,13 @@ def _main():
         preview_session_full(args.preview_full)
         return
     if args.hide:
-        sid = _trim_sid(args.hide)
+        sid = _resolve_sid_arg(args.hide, HIDDEN_FILE)
         now_hidden = _toggle_in_set(HIDDEN_FILE, sid)
         state = _c("HIDDEN", GRAY) if now_hidden else _c("visible", GREEN)
         print(f"  {sid[:8]}: {state}", file=sys.stderr)
         return
     if args.favorite:
-        sid = _trim_sid(args.favorite)
+        sid = _resolve_sid_arg(args.favorite, FAVORITE_FILE)
         now_fav = _toggle_in_set(FAVORITE_FILE, sid)
         state = _c("* favorite", YELLOW) if now_fav else _c("not favorite", GRAY)
         print(f"  {sid[:8]}: {state}", file=sys.stderr)

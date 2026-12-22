@@ -6,6 +6,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed (whole-system audit, 2026-12)
+- **A folder with `_`, a space or non-ASCII letters in its name showed another
+  project's sessions** in `--here` (and `--fav-current` could star an unrelated
+  session): the folder → project-dir mapping now follows Claude Code's rule.
+- **Session memory is separated per `CLAUDE_CONFIG_DIR`.** Another account's
+  sessions no longer appear as "deleted", and an unreadable projects folder no
+  longer makes every remembered session look gone (nothing is trimmed then).
+- **A paste while a dialog is open no longer lands in the agent behind it.**
+- **Codex panes restore from a named workset** (they were saved, then refused).
+- **A stopped mirror cuts the connections it had already accepted** and releases
+  its port; a non-ASCII token is just a wrong token.
+- Shift/Ctrl + Backspace, Tab and Space reach the agent on kitty-protocol
+  terminals (they were dropped).
+- Leaving a full-screen (alternate) view repaints the pane; a drag selection
+  carried from scrollback down to the live bottom copies all of its lines.
+- The preview refreshes after a favorite / hide / rename and after a
+  "no sessions match" message.
+- Menu `u` no longer asks "open elsewhere?" for every out-of-scope pane, and an
+  expired pane counts as skipped, not as awaiting confirmation.
+- A workset saves when a pane title contains a tab character.
+- `--hide` / `--favorite` accept the 8-character id `--table` prints, and refuse
+  an unknown or ambiguous one instead of reporting success.
+- Requires `textual>=7.0` (the declared `>=0.50` never worked).
+- `.githooks/pre-push` is executable, so the identity guard and test gate run.
+
 ### Changed (BREAKING — keymap v2)
 - **One command menu, every action; no Shift+F-keys.** Shift/Ctrl/Alt+F-keys never
   reached saikai over PuTTY (default mode), Termius or zellij, and a modified F3 is

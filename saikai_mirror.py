@@ -18,6 +18,7 @@ import json
 import os
 import queue
 import re
+import socket
 import socketserver
 import sys
 import threading
@@ -1339,9 +1340,22 @@ class MirrorHub:
         with self._clients_lock:
             for cq in list(self._clients) + list(self._pane_clients):
                 self._offer_sentinel(cq)   # even a full queue must get the sentinel
+        # Stopped means DARK: an already-accepted keep-alive connection would
+        # otherwise keep reading /files, /file and /stream for as long as it kept
+        # talking — through a whole foreground resume. Drop control, stop
+        # accepting, release the port and cut every open socket. (#audit-mirror-stop)
+        self._control_enabled = False
         if self._httpd is not None:
             try:
                 self._httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                self._httpd.server_close()
+            except Exception:
+                pass
+            try:
+                self._httpd.close_accepted()
             except Exception:
                 pass
 
@@ -4027,7 +4041,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         from urllib.parse import urlparse, parse_qs
         q = parse_qs(urlparse(self.path).query)
         got = (q.get("token") or [""])[0]
-        ok = hmac.compare_digest(got, hub._token)
+        ok = _ct_equal(got, hub._token)
         if ok:
             hub._mark_proven(src)     # authenticated → exempt from lockouts (grace)
         else:
@@ -4044,7 +4058,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if hub._input_locked_out(src):
             return False
         got = self.headers.get("X-Mirror-Write-Key", "")
-        ok = hmac.compare_digest(got, hub._write_key)
+        ok = _ct_equal(got, hub._write_key)
         if ok:
             hub._clear_bad_key(src)                   # legit key → clear the streak
             hub._mark_proven(src)                     # + exempt from lockouts (grace)
@@ -4113,7 +4127,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                "/addon-saikai-rich-graphemes.js": "application/javascript",
                "/xterm.min.css": "text/css"}
 
+    def _hub_stopped(self) -> bool:
+        """A stopped hub answers nothing, even on a socket it failed to cut."""
+        if not self.server.hub._stopped.is_set():
+            return False
+        self.close_connection = True
+        try:
+            self.send_error(503, "mirror stopped")
+        except Exception:
+            pass
+        return True
+
     def do_GET(self):
+        if self._hub_stopped():
+            return
         if not self._host_ok():
             self.send_error(403, "forbidden")
             return
@@ -4421,6 +4448,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_error(code, msg)
 
     def do_POST(self):
+        if self._hub_stopped():
+            return
         path = self.path.split("?", 1)[0]
         if path == "/input":
             self._do_input()
@@ -4587,6 +4616,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
 
+def _ct_equal(got: str, want: str) -> bool:
+    """Constant-time compare that takes ANY client string: compare_digest raises
+    TypeError on non-ASCII str, which an unauthenticated peer could turn into a
+    traceback on the host terminal. (#audit-mirror-nonascii)"""
+    return hmac.compare_digest(got.encode("utf-8", "surrogateescape"),
+                               want.encode("utf-8", "surrogateescape"))
+
+
 class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
@@ -4610,6 +4647,16 @@ class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self._conn_per_ip[ip] = self._conn_per_ip.get(ip, 0) + 1
             self._conn_ip[request] = ip
         return True
+
+    def close_accepted(self) -> None:
+        """Cut every connection a handler thread still holds (hub.stop)."""
+        with self._conn_lock:
+            socks = list(self._conn_ip)
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
 
     def shutdown_request(self, request):
         with self._conn_lock:
