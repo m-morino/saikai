@@ -14005,7 +14005,15 @@ def find_project_dir(cwd: Path) -> Path | None:
     # appear MID-segment) must not match. Wrapping both keys in dashes makes the
     # containment test align on segment edges. (#audit-projdir-substr)
     padded_cwd = "-" + cwd_key + "-"
-    for cand in _project_dirs(projects_root):
+    # The cwd's OWN dir wins outright. The folded keys cannot tell /w/日本語
+    # ('-w---') from its parent /w ('-w'), so without this the pick between
+    # them depended on directory order. (#audit-projdir-encode)
+    exact = _encode_project_dir(str(cwd.resolve())).lower()
+    cands = list(_project_dirs(projects_root))
+    for cand in cands:
+        if cand.name.lower() == exact:
+            return cand
+    for cand in cands:
         cand_key = _projdir_key(cand.name)
         if cand_key and ("-" + cand_key + "-") in padded_cwd:
             if len(cand_key) > best_len:
